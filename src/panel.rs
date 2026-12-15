@@ -148,7 +148,7 @@ thread_local! {
 enum Job {
     Change(Change),
     Rgb(u16, (u8, u8, u8)), // свой цвет эффекта
-    Restore, // вернуть таблицу «как до виджета»
+    Restore(u64), // вернуть таблицу «как до виджета»
 }
 
 struct Loaded {
@@ -207,7 +207,7 @@ fn worker(hwnd: isize, rx: mpsc::Receiver<(u64, Option<Job>)>) {
                         pal[m as usize * 21..][..3].copy_from_slice(&[r, g, b]);
                         kb::apply(t, Change::Color(0));
                     }
-                    Job::Restore => {}
+                    Job::Restore(_) => {}
                 }
             }
             out.battery = Some((76, false));
@@ -217,6 +217,7 @@ fn worker(hwnd: isize, rx: mpsc::Receiver<(u64, Option<Job>)>) {
                 out.cfg = Some(Config { table: t.clone(), palette: pal.clone() });
             }
         } else {
+            let mut report = None;
             let mut jobs = jobs.into_iter();
             kb::with_dev(|d| {
                 match d.model()? {
@@ -231,7 +232,10 @@ fn worker(hwnd: isize, rx: mpsc::Receiver<(u64, Option<Job>)>) {
                     match j {
                         Job::Change(c) => { d.change(c); }
                         Job::Rgb(m, rgb) => { d.set_rgb(m, rgb); }
-                        Job::Restore => { kb::restore_backup(d); }
+                        Job::Restore(id) => {
+                            report = Some(if d.id == id { kb::restore_backup(d) }
+                                else { "Подключение изменилось. Восстановление отменено.".into() });
+                        }
                     }
                 }
                 // пока писали, пришли новые правки — сразу к ним, перечитаем после
@@ -245,6 +249,13 @@ fn worker(hwnd: isize, rx: mpsc::Receiver<(u64, Option<Job>)>) {
                 }
                 Some(())
             });
+            if jobs.any(|j| matches!(j, Job::Restore(_))) {
+                report = Some("Клавиатура F75 не отвечает. Ничего не восстановлено.".into());
+            }
+            if let Some(text) = report {
+                drop(_l);
+                crate::message(std::ptr::null_mut(), &text, MB_ICONINFORMATION);
+            }
         }
         if !carry.is_empty() {
             continue;
@@ -321,8 +332,8 @@ pub fn hide_now() {
 }
 
 // Пункт меню трея: таблица «как до виджета». Панель (если открыта) покажет новые значения сама
-pub fn restore_backup() {
-    run(Some(Job::Restore));
+pub fn restore_backup(id: u64) {
+    run(Some(Job::Restore(id)));
 }
 
 // Клик по иконке: открыть или спрятать

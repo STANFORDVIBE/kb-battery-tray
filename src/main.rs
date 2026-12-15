@@ -18,7 +18,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW},
     System::Registry::*,
-    System::Threading::CreateMutexW,
+    System::Threading::{CreateMutexW, CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE},
     Networking::WinInet::DeleteUrlCacheEntryW,
     Security::Cryptography::*,
     System::Com::Urlmon::URLDownloadToFileW,
@@ -59,10 +59,13 @@ fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+const SINGLE: &str = "KbBatteryTray_single";
+const READY: &str = "KbBatteryTray_UPDATE_READY";
+
 fn main() {
     unsafe {
-        let mutex = CreateMutexW(ptr::null(), 1, w("KbBatteryTray_single").as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let mutex = CreateMutexW(ptr::null(), 1, w(SINGLE).as_ptr());
+        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
             return;
         }
         let hinst = GetModuleHandleW(ptr::null());
@@ -77,7 +80,7 @@ fn main() {
             ptr::null_mut(), ptr::null_mut(), hinst, ptr::null());
         let tb = RegisterWindowMessageW(w("TaskbarCreated").as_ptr());
         ST.with(|s| { let mut s = s.borrow_mut(); s.hwnd = hwnd; s.taskbar_msg = tb; s.mutex = mutex; });
-        remove_old_exe();
+        if hwnd.is_null() { return; }
         autorun_fix_path();
         SetProcessDPIAware();
         panel::init();
@@ -89,6 +92,15 @@ fn main() {
             s.tip = "Клавиатура: ищу…".into();
         });
         notify(NIM_ADD);
+        if let Ok(name) = std::env::var(READY) {
+            let event = OpenEventW(EVENT_MODIFY_STATE, 0, w(&name).as_ptr());
+            if !event.is_null() {
+                SetEvent(event);
+                CloseHandle(event);
+            }
+        } else {
+            remove_old_exe();
+        }
         read_battery(hwnd);
         SetTimer(hwnd, 1, 30_000, None);
 
@@ -150,9 +162,10 @@ unsafe fn menu(hwnd: HWND) {
     match cmd as usize {
         ID_REFRESH => read_battery(hwnd),
         ID_RESTORE => {
-            let ask = "Вернуть подсветку, сон и раскладку клавиатуры такими, какими они были до первой правки из виджета?";
-            if message(hwnd, ask, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
-                panel::restore_backup();
+            let Some(id) = kb::current_id() else { return };
+            let ask = format!("Вернуть настройки из копии F75-{id:016X}?\n\nКопия привязана к подключению. Если к тому же приёмнику подключили другую клавиатуру, нажми «Нет».");
+            if message(hwnd, &ask, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
+                panel::restore_backup(id);
             }
         }
         ID_AUTORUN => autorun_set(!autorun_get()),
@@ -448,18 +461,65 @@ fn install() -> Result<(), String> {
         return Err("подпись не сходится — это не официальная версия, ставить не буду".into());
     }
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(&exe, &old).map_err(|e| e.to_string())?;
-    if let Err(e) = std::fs::rename(&new, &exe) {
-        let _ = std::fs::rename(&old, &exe); // вернуть как было
-        return Err(e.to_string());
-    }
-    ST.with(|s| unsafe { CloseHandle(s.borrow().mutex) });
-    if let Err(e) = std::process::Command::new(&exe).spawn() {
-        return Err(format!("новая версия не запустилась: {e}")); // exe уже новый — запустится при следующем старте
-    }
+    swap_and_start(&exe, &new, &old, || launch_update(&exe))?;
     notify(NIM_DELETE);
     unsafe { PostQuitMessage(0) };
     Ok(())
+}
+
+fn swap_and_start(exe: &std::path::Path, new: &std::path::Path, old: &std::path::Path,
+                  start: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    std::fs::rename(exe, old).map_err(|e| e.to_string())?;
+    let result = std::fs::rename(new, exe).map_err(|e| e.to_string()).and_then(|_| start());
+    if let Err(reason) = result {
+        return match std::fs::rename(old, exe) {
+            Ok(()) => Err(format!("{reason}. Возвращена предыдущая версия.")),
+            Err(e) => Err(format!("{reason}. Не удалось вернуть {}: {e}", old.display())),
+        };
+    }
+    Ok(())
+}
+
+fn launch_update(exe: &std::path::Path) -> Result<(), String> {
+    let name = format!("{READY}_{}", std::process::id());
+    unsafe {
+        let event = CreateEventW(ptr::null(), 1, 0, w(&name).as_ptr());
+        if event.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+        ST.with(|s| CloseHandle(s.borrow().mutex));
+        let result = (|| {
+            let mut child = std::process::Command::new(exe).env(READY, &name).spawn()
+                .map_err(|e| format!("Новая версия не запустилась: {e}"))?;
+            for _ in 0..100 {
+                if child.try_wait().ok().flatten().is_some() {
+                    return Err("Новая версия сразу закрылась".into());
+                }
+                if WaitForSingleObject(event, 100) == 0 { return Ok(()); }
+            }
+            // Останавливаем только что запущенную нами копию перед откатом.
+            if child.kill().is_ok() { let _ = child.wait(); }
+            Err("Новая версия не подтвердила запуск".into())
+        })();
+        CloseHandle(event);
+        if result.is_err() {
+            ST.with(|s| s.borrow_mut().mutex = CreateMutexW(ptr::null(), 1, w(SINGLE).as_ptr()));
+        }
+        result
+    }
+}
+
+#[test]
+fn failed_launch_restores_original() {
+    let dir = std::env::temp_dir().join(format!("{READY}_{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (exe, new, old) = (dir.join("current"), dir.join("new"), dir.join("old"));
+    std::fs::write(&exe, b"original").unwrap();
+    std::fs::write(&new, b"update").unwrap();
+    assert!(swap_and_start(&exe, &new, &old, || Err("failed".into())).is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"original");
+    assert!(swap_and_start(&exe, &new, &old, || unreachable!()).is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"original");
+    std::fs::remove_file(exe).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 fn signature_ok(pubkey: &[u8], data: &[u8], sig: &[u8]) -> bool {

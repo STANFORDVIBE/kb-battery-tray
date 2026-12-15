@@ -27,6 +27,7 @@ const H: f32 = FOOT + 120.0;
 const S: f32 = 16.0; // поле под тень
 const WM_KEYS_LOADED: u32 = WM_APP + 20;
 const WM_PICK_FILE: u32 = WM_APP + 21;
+const WM_CONFIRM_RESTORE: u32 = WM_APP + 22;
 const T_RETRY: usize = 1;
 
 const FN: usize = 53; // клавиша Fn: её не трогаем, иначе пропадёт Fn-слой
@@ -85,6 +86,7 @@ struct Win {
     layer: u8,
     keys: Option<[Vec<u32>; 2]>, // обычный слой и Fn-слой
     confirmed: Option<[Vec<u32>; 2]>, // что клавиатура сказала в последний раз
+    device: Option<u64>,
     orig: Option<Vec<Vec<u32>>>,  // как было до виджета (копия делается при первой записи)
     sel: Option<usize>,
     note: Option<String>, // разовое сообщение в строке подсказки
@@ -110,12 +112,13 @@ fn with<R>(f: impl FnOnce(&mut Win) -> R) -> Option<R> {
 // ───── фоновый поток: чтение и запись раскладки ─────
 enum Job {
     Load,
-    Write(u8, usize, u32), // слой, позиция, новый код
-    Restore,
+    Write(Option<u64>, u8, usize, u32), // слой, позиция, новый код
+    Restore(Option<u64>),
 }
 
 struct Loaded {
     seq: u64,
+    device: Option<u64>,
     keys: Option<[Vec<u32>; 2]>,
     ok: bool,
 }
@@ -135,13 +138,13 @@ fn run(job: Job) {
 fn worker(rx: mpsc::Receiver<(u64, Job)>) {
     while let Result::Ok((seq, job)) = rx.recv() {
         let _l = kb::lock();
-        let mut out = Loaded { seq, keys: None, ok: true };
+        let mut out = Loaded { seq, device: None, keys: None, ok: true };
         if cfg!(debug_assertions) && std::env::var_os("KB_FAKE").is_some() {
             let mut f = FAKE.lock().unwrap_or_else(|e| e.into_inner());
             let k = f.get_or_insert_with(|| [sample(0), sample(1)]);
             match &job {
-                Job::Write(l, i, v) => k[*l as usize][*i] = *v,
-                Job::Restore => if let Some(o) = kb::keys_backup() { *k = [o[0].clone(), o[1].clone()] },
+                Job::Write(_, l, i, v) => k[*l as usize][*i] = *v,
+                Job::Restore(_) => if let Some(o) = kb::keys_backup() { *k = [o[0].clone(), o[1].clone()] },
                 Job::Load => {}
             }
             out.keys = Some(k.clone());
@@ -150,10 +153,11 @@ fn worker(rx: mpsc::Receiver<(u64, Job)>) {
                 if !d.is_f75() {
                     return None; // раскладка нарисована под F75 — чужую модель не трогаем
                 }
+                out.device = Some(d.id);
                 out.ok = match &job {
                     Job::Load => true,
-                    Job::Write(l, i, v) => d.set_key(*l, *i, *v),
-                    Job::Restore => kb::restore_keys(d),
+                    Job::Write(id, l, i, v) => *id == Some(d.id) && d.set_key(*l, *i, *v),
+                    Job::Restore(id) => *id == Some(d.id) && kb::restore_keys(d),
                 };
                 out.keys = Some([d.read_keys(0)?, d.read_keys(1)?]);
                 Some(())
@@ -204,7 +208,7 @@ pub fn open() {
         }
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_hook), hinst, 0);
         let win = Win {
-            hwnd, scale, fonts: panel::new_fonts(), layer: 0, keys: None, confirmed: None, orig: kb::keys_backup(), sel: None, note: None,
+            hwnd, scale, fonts: panel::new_fonts(), layer: 0, keys: None, confirmed: None, device: None, orig: None, sel: None, note: None,
             busy: false, loaded: false, hits: Vec::new(), hover: None, held: 0, combo: 0, swallow: Vec::new(), hook,
         };
         WIN.with(|c| *c.borrow_mut() = Some(win));
@@ -298,11 +302,7 @@ impl Win {
                 }
             }
             Act::Cancel => self.sel = None,
-            Act::ResetAll => {
-                self.sel = None;
-                self.busy = true;
-                run(Job::Restore);
-            }
+            Act::ResetAll => unsafe { PostMessageW(self.hwnd, WM_CONFIRM_RESTORE, 0, 0); },
         }
         self.render();
     }
@@ -318,7 +318,7 @@ impl Win {
         }
         k[i] = v;
         self.busy = true;
-        run(Job::Write(layer, i, v));
+        run(Job::Write(self.device, layer, i, v));
         self.render();
     }
 
@@ -377,10 +377,11 @@ impl Win {
         self.busy = false;
         self.loaded = true;
         if r.keys.is_some() {
+            self.device = r.device;
             self.confirmed = r.keys.clone();
         }
         self.keys = self.confirmed.clone(); // запись не дошла — показываем то, что в клавиатуре на самом деле
-        self.orig = kb::keys_backup();
+        self.orig = self.device.and_then(kb::keys_for);
         if r.ok {
             self.note = None; // проснулась и ответила — старое «спит» уже неправда
         } else {
@@ -849,6 +850,20 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             KillTimer(hwnd, T_RETRY);
             run(Job::Load);
         }
+        WM_CONFIRM_RESTORE => {
+            if let Some(Some(id)) = with(|w| w.device) {
+                let ask = format!("Вернуть раскладку F75-{id:016X}? Если к приёмнику привязана другая клавиатура, нажми «Нет».");
+                if crate::message(hwnd, &ask, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
+                    with(|w| {
+                        if w.device != Some(id) || w.busy { return; }
+                        w.sel = None;
+                        w.busy = true;
+                        run(Job::Restore(Some(id)));
+                        w.render();
+                    });
+                }
+            }
+        }
         WM_PICK_FILE => pick_file(),
         WM_SETCURSOR if (lp & 0xFFFF) as u32 == HTCLIENT => return 1,
         // любое закрытие (крестик, Esc, Alt+F4): снимаем перехват клавиатуры и забываем окно
@@ -917,7 +932,7 @@ mod tests {
     fn capture_combo_and_modifier() {
         let keys = |v: u32| { let mut k = sample(0); k[3] = v; k };
         let mut w = Win {
-            hwnd: ptr::null_mut(), scale: 1.0, fonts: unsafe { mem::zeroed() }, layer: 0, keys: Some([sample(0), sample(1)]), confirmed: None, orig: None,
+            hwnd: ptr::null_mut(), scale: 1.0, fonts: unsafe { mem::zeroed() }, layer: 0, keys: Some([sample(0), sample(1)]), confirmed: None, device: None, orig: None,
             sel: Some(3), note: None, busy: false, loaded: true, hits: Vec::new(), hover: None, held: 0, combo: 0, swallow: Vec::new(),
             hook: ptr::null_mut(),
         };

@@ -68,7 +68,9 @@ pub fn remember(p: &[u16]) {
 // Первый удачный ответ клавиатуры с любого интерфейса донгла
 pub fn with_dev<R>(mut f: impl FnMut(&Dev) -> Option<R>) -> Option<R> {
     paths().into_iter().find_map(|p| {
-        let r = f(&Dev::open(&p)?)?;
+        let dev = Dev::open(&p)?;
+        let r = f(&dev)?;
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(dev.id);
         remember(&p);
         Some(r)
     })
@@ -166,7 +168,14 @@ pub fn apply(t: &mut [u8], c: Change) -> bool {
     true
 }
 
+static CURRENT: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+pub fn current_id() -> Option<u64> {
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct Dev {
+    pub id: u64,
     h: HANDLE,
     ev: HANDLE,
 }
@@ -190,7 +199,11 @@ impl Dev {
                 return None;
             }
             let ev = CreateEventW(ptr::null(), 1, 0, ptr::null());
-            let d = Dev { h, ev };
+            let mut serial = [0u16; 128];
+            if HidD_GetSerialNumberString(h, serial.as_mut_ptr().cast(), 256) == 0 {
+                serial.fill(0);
+            }
+            let d = Dev { h, ev, id: device_id(path, &serial) };
             // палитра приходит 35 кадрами разом, а Windows по умолчанию держит лишь 32 — хвост бы терялся
             (!ev.is_null() && is_vendor_if(h) && HidD_SetNumInputBuffers(h, 128) != 0).then_some(d)
         }
@@ -338,7 +351,7 @@ impl Dev {
     // Одна правка: свежая таблица из клавиатуры → правка → запись. Первая запись заодно сохраняет таблицу «как было»
     pub fn change(&self, c: Change) -> bool {
         let Some(mut t) = self.read_multi(0x44) else { return false };
-        if !backup("backup.bin", &t) {
+        if !backup(self.id, "backup.bin", &t) {
             return false; // копию «как было» не сохранить — не рискуем
         }
         let before = t.clone();
@@ -374,9 +387,11 @@ impl Dev {
         if keys.len() != KEYS || layer > 2 {
             return false;
         }
-        if !backup_path(KEYS_BACKUP).exists() {
+        if backup_path(self.id, KEYS_BACKUP).exists() {
+            if keys_for(self.id).is_none() { return false; }
+        } else {
             let Some(all) = (0..3).map(|l| self.read_keys(l)).collect::<Option<Vec<_>>>() else { return false };
-            if !backup(KEYS_BACKUP, &all.concat().iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>()) {
+            if !backup(self.id, KEYS_BACKUP, &all.concat().iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>()) {
                 return false; // копию «как было» не сохранить — не рискуем
             }
         }
@@ -403,7 +418,7 @@ impl Dev {
     pub fn set_rgb(&self, mode: u16, (r, g, b): (u8, u8, u8)) -> bool {
         let at = mode as usize * 21;
         let Some(mut p) = self.read_multi(0x49).filter(|p| p.len() >= PALETTE_LEN && at + 3 <= PALETTE_LEN) else { return false };
-        if !backup("backup-colors.bin", &p) {
+        if !backup(self.id, "backup-colors.bin", &p) {
             return false;
         }
         p[at..at + 3].copy_from_slice(&[r, g, b]);
@@ -499,46 +514,115 @@ unsafe fn is_vendor_if(h: HANDLE) -> bool {
 
 // ───── копия настроек «как было до виджета» ─────
 
-fn backup_path(name: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("KbBatteryTray").join(name)
+// Стабильный идентификатор подключения Windows и серийного номера, когда он доступен.
+fn device_id(path: &[u16], serial: &[u16]) -> u64 {
+    path.iter().chain(serial).fold(0xcbf29ce484222325, |h, &v| (h ^ v as u64).wrapping_mul(0x100000001b3))
 }
 
-// Только один раз — самые первые настройки, до любых правок. true — копия есть на диске.
-// Пишем во временный файл и переименовываем: оборванная запись не оставит битую копию
-fn backup(name: &str, t: &[u8]) -> bool {
-    let p = backup_path(name);
-    if p.exists() {
-        return true;
+fn backup_path(id: u64, name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
+        .join("KbBatteryTray").join(format!("F75-{id:016X}")).join(name)
+}
+
+const PARTS: [(&str, &str); 3] = [
+    ("backup-colors.bin", "Палитра"), ("backup.bin", "Настройки"), (KEYS_BACKUP, "Раскладка"),
+];
+
+fn valid(name: &str, data: &[u8]) -> bool {
+    match name {
+        KEYS_BACKUP => data.len() == 3 * KEYS * 4,
+        "backup.bin" => data.len() >= 100 && slot(data, 1).is_some(),
+        "backup-colors.bin" => data.len() >= PALETTE_LEN,
+        _ => false,
     }
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+}
+
+// Контрольная сумма включает адресата и тип данных. Чужой файл не применяем.
+fn digest(id: u64, name: &str, data: &[u8]) -> Option<[u8; 32]> {
+    use windows_sys::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+    let bytes = [&id.to_le_bytes()[..], name.as_bytes(), data].concat();
+    let mut hash = [0; 32];
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, ptr::null(), 0, bytes.as_ptr(),
+        bytes.len() as u32, hash.as_mut_ptr(), 32) };
+    (status == 0).then_some(hash)
+}
+
+fn decode(id: u64, name: &str, mut data: Vec<u8>) -> Option<Vec<u8>> {
+    let len = data.len().checked_sub(32)?;
+    if !valid(name, &data[..len]) || digest(id, name, &data[..len])? != data[len..] { return None; }
+    data.truncate(len);
+    Some(data)
+}
+
+fn read_part(id: u64, name: &str) -> Result<Option<Vec<u8>>, &'static str> {
+    match std::fs::read(backup_path(id, name)) {
+        Ok(data) => decode(id, name, data).map(Some).ok_or("копия повреждена или от другого устройства"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("ошибка чтения"),
     }
+}
+
+fn backup(id: u64, name: &str, t: &[u8]) -> bool {
+    match read_part(id, name) {
+        Ok(Some(_)) => return true,
+        Err(_) => return false,
+        Ok(None) => {}
+    }
+    if !valid(name, t) { return false; }
+    let Some(hash) = digest(id, name, t) else { return false };
+    let p = backup_path(id, name);
+    if std::fs::create_dir_all(p.parent().unwrap()).is_err() { return false; }
     let tmp = p.with_extension("tmp");
-    std::fs::write(&tmp, t).is_ok() && std::fs::rename(&tmp, &p).is_ok()
+    std::fs::write(&tmp, [t, &hash].concat()).is_ok() && std::fs::rename(tmp, p).is_ok()
 }
 
 pub fn has_backup() -> bool {
-    ["backup.bin", "backup-colors.bin", KEYS_BACKUP].iter().any(|n| backup_path(n).exists())
+    current_id().is_some_and(|id| PARTS.iter().any(|(n, _)| !matches!(read_part(id, n), Ok(None))))
 }
 
-// Раскладка «как было» по слоям; None — клавиши ещё не трогали
+fn layers(b: &[u8]) -> Vec<Vec<u32>> {
+    codes(b).collect::<Vec<_>>().chunks(KEYS).map(<[u32]>::to_vec).collect()
+}
+
+pub fn keys_for(id: u64) -> Option<Vec<Vec<u32>>> {
+    Some(layers(&read_part(id, KEYS_BACKUP).ok()??))
+}
+
 pub fn keys_backup() -> Option<Vec<Vec<u32>>> {
-    let b = std::fs::read(backup_path(KEYS_BACKUP)).ok().filter(|b| b.len() == 3 * KEYS * 4)?;
-    let all: Vec<u32> = codes(&b).collect();
-    Some(all.chunks(KEYS).map(<[u32]>::to_vec).collect())
+    keys_for(current_id()?)
 }
 
-// Палитры возвращаем, только если их меняли (есть копия)
-pub fn restore_backup(d: &Dev) -> bool {
-    let colors = std::fs::read(backup_path("backup-colors.bin")).map_or(true, |p| d.write_palette(&p));
-    let table = std::fs::read(backup_path("backup.bin")).map_or(true, |t| d.write_table(&t));
-    let keys = keys_backup().map_or(true, |_| restore_keys(d));
-    colors && table && keys
+fn restore_parts(parts: [Result<Option<Vec<u8>>, &'static str>; 3],
+                 mut write: impl FnMut(usize, &[u8]) -> bool) -> String {
+    let blocked = parts.iter().any(Result::is_err);
+    let mut report = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let status = match part {
+            Err(message) => *message,
+            Ok(None) => "нет копии",
+            Ok(Some(_)) if blocked => "отменено до записи",
+            Ok(Some(data)) if write(i, data) => "восстановлено и проверено",
+            Ok(Some(_)) => "ошибка записи или проверки",
+        };
+        report.push(format!("{} — {status}", PARTS[i].1));
+    }
+    report.join("\n")
 }
 
-// Раскладку «как было»: переписываем только слои, которые отличаются от копии
+pub fn restore_backup(d: &Dev) -> String {
+    restore_parts(PARTS.map(|(name, _)| read_part(d.id, name)), |i, data| match i {
+        0 => d.write_palette(data),
+        1 => d.write_table(data),
+        _ => apply_keys(d, &layers(data)),
+    })
+}
+
 pub fn restore_keys(d: &Dev) -> bool {
-    keys_backup().is_some_and(|k| (0..3).all(|l| d.read_keys(l).as_ref() == Some(&k[l as usize]) || d.write_keys(l, &k[l as usize])))
+    keys_for(d.id).is_some_and(|k| apply_keys(d, &k))
+}
+
+fn apply_keys(d: &Dev, k: &[Vec<u32>]) -> bool {
+    (0..3).all(|l| d.read_keys(l).as_ref() == Some(&k[l as usize]) || d.write_keys(l, &k[l as usize]))
 }
 
 // Байты клавиатуры → коды клавиш (по 4 байта, старший вперёд)
@@ -580,6 +664,28 @@ pub fn hue_sat((r, g, b): (u8, u8, u8)) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backups_are_bound_to_device_and_contents() {
+        let a = device_id(&[1], &[2]);
+        let b = device_id(&[2], &[2]);
+        let name = "backup.bin";
+        assert_ne!(backup_path(a, name), backup_path(b, name));
+        let mut bytes = SAMPLE.to_vec();
+        bytes.extend(digest(a, name, &bytes).unwrap());
+        assert_eq!(decode(a, name, bytes.clone()).unwrap(), SAMPLE);
+        assert!(decode(b, name, bytes.clone()).is_none());
+        bytes[1] ^= 1;
+        assert!(decode(a, name, bytes).is_none());
+    }
+
+    #[test]
+    fn validate_before_writing_and_report_each_result() {
+        let report = restore_parts([Ok(Some(vec![1])), Ok(None), Err("ошибка чтения")], |_, _| unreachable!());
+        assert!(report.contains("отменено") && report.contains("нет копии") && report.contains("ошибка чтения"));
+        let report = restore_parts([Ok(Some(vec![1])), Ok(Some(vec![2])), Ok(None)], |i, _| i == 0);
+        assert!(report.contains("восстановлено") && report.contains("ошибка записи"));
+    }
 
     fn hex(s: &str) -> Vec<u8> {
         s.split(['-', ' ']).map(|b| u8::from_str_radix(b, 16).unwrap()).collect()
